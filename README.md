@@ -1,97 +1,82 @@
-# Robot safety filter
+# Robot Safety Filter
 
 [![CI](https://github.com/gislamog/robot-safety-filter/actions/workflows/ci.yml/badge.svg)](https://github.com/gislamog/robot-safety-filter/actions/workflows/ci.yml)
 
-A simulated robot drives toward a goal using a planner that knows nothing about obstacles. Ten
-times a second, a safety filter checks 55 possible commands and vetoes the ones likely to cause a
-crash in the next 1.5 seconds. This project compares two ways of making that call, a neural
-network and plain geometry, and finds that using both works far better than either.
+This project is a simulated robot that tries to reach a goal without crashing into anything. The part that steers toward the goal doesn't know about obstacles at all, so a separate safety filter checks each possible driving command and blocks the ones that would probably cause a crash within the next 1.5 seconds.
 
-![The same drive twice: without a filter the robot hits an obstacle, with the filter it steers around it and arrives](docs/drive.gif)
+There are two versions of the filter: a neural network trained in PyTorch, and a geometry check that uses the LiDAR readings directly. They crashed about as often as each other on maps similar to the training data, but using them together brought crashes down from 7.2% to 0.6%.
+
+![Side by side: the robot crashes into an obstacle without the filter, and drives around it with the filter](docs/drive.gif)
+
+## Background
+
+I first worked on collision prediction in a graduate AI course. This is a separate project on the same topic, with its own simulator, data, and model. It doesn't include any course materials.
 
 ## Results
 
-Each policy drove the same 1,000 tasks on maps that were not used for training or design.
+Every version was tested on the same 1,000 drives. Half were on maps similar to the training maps, and half were on maps with more obstacles than the model was trained on. None of these maps were used for training.
 
-![Crash rates for six policies on two kinds of map](docs/crash-rates.png)
+![Chart of crash rates for each version on both types of maps](docs/crash-rates.png)
 
-| | Familiar maps: crashed | reached goal | Crowded maps: crashed | reached goal |
+| | Crashed (similar maps) | Reached goal (similar maps) | Crashed (crowded maps) | Reached goal (crowded maps) |
 |---|---:|---:|---:|---:|
 | No filter | 69.8% | 30.2% | 91.6% | 8.4% |
-| Network, random states only | 12.0% | 56.0% | 18.8% | 30.2% |
-| Network, plus its own driving | 8.0% | 57.0% | 16.6% | 32.8% |
-| LiDAR geometry, no learning | 7.2% | 59.8% | 9.4% | 34.0% |
-| **Geometry and network together** | **0.6%** | **64.8%** | **1.2%** | **39.0%** |
+| Neural network, first version | 12.0% | 56.0% | 18.8% | 30.2% |
+| Neural network, final version | 8.0% | 57.0% | 16.6% | 32.8% |
+| LiDAR geometry | 7.2% | 59.8% | 9.4% | 34.0% |
+| Neural network + LiDAR geometry | 0.6% | 64.8% | 1.2% | 39.0% |
 | Perfect knowledge of the map | 0.0% | 69.4% | 0.0% | 45.6% |
 
-The remaining drives ran out of time. That is the planner's limit, not the filter's: it only looks
-1.5 seconds ahead, so it can get stuck behind a wide obstacle even with perfect knowledge.
+The last row isn't a real filter. It checks commands against the actual map, which shows the best result possible with this setup.
 
-**The two filters fail in different places.** Geometry only knows about the points its beams hit,
-so it can miss an obstacle's edge between two beams. Of its 36 crashes on familiar maps, 14 could
-be traced to a command it wrongly allowed in the final 1.5 seconds. A dense, noise-free scan would
-have vetoed all 14, and the network, seeing the same sparse scan, would have vetoed 12. The network
-has misses of its own, and geometry catches most of those.
+The drives that didn't crash or reach the goal ran out of time. The robot only plans about a second and a half ahead, so it can get stuck behind a large obstacle even when it knows exactly where everything is.
 
-**A good test score did not mean good driving.** Trained on random states, the network scored
-about the same as geometry on held-out examples (97.9% of crashes caught against 98.5%, both with
-about 3% false alarms), then crashed almost twice as often behind the wheel (154 drives against
-83). The planner takes its
-favorite of 55 commands every time, so it seeks out exactly the ones the network wrongly calls
-safe. Training on states from the network's own driving helped, but did not close the gap on
-crowded maps.
+### Why the first version of the network crashed more
+
+When tested on saved examples, the first version of the network caught 97.9% of crashes and the geometry check caught 98.5%, both with about 3% false alarms. Once they were actually driving, the network crashed in 154 of the 1,000 drives and the geometry check in 83.
+
+This is because the robot looks at 55 commands at a time and picks its favorite out of the ones marked safe. If the network is wrong about even one of them, there's a good chance the robot will pick it. The training data was also made of random positions, which didn't include many of the tight spots the robot gets into when it's driving.
+
+To fix this, the final version was also trained on positions from the network's own drives (this method is called DAgger). That lowered it to 123 crashes, but most of the improvement was on the maps similar to the training data.
+
+### Why using both works better
+
+The geometry check only knows about the exact points the LiDAR beams hit, so it can miss the edge of an obstacle that falls between two beams. It crashed 36 times on the similar maps, and 14 of those could be traced back to a command it should have blocked right before the crash. The network would have blocked 12 of those 14 using the same LiDAR reading. The network makes mistakes too, but the geometry check catches most of them.
 
 ## How it works
 
-1. **Simulate.** Random rooms with circles and rotated boxes, a robot with limited acceleration,
-   and a 36-beam LiDAR with noise and dropped beams. It is written in NumPy and works on batches.
-2. **Label.** For a random state and command, simulate holding that command for 1.5 seconds on the
-   true map and record whether the robot touches anything.
-3. **Train.** A small PyTorch network takes the scan, the current velocity and a command, and
-   estimates the probability of a crash.
-4. **Learn from driving.** Let the network drive, label the states it gets itself into, add them to
-   the training set and train again, for three rounds (the DAgger approach).
-5. **Calibrate.** Scale the outputs on validation maps so that a stated 20% risk means about 20%,
-   then set the veto threshold to catch 98% of crashes. The geometry's safety margin is tuned to
-   the same target, so neither side gets an advantage.
-6. **Drive.** Pick the command that best serves the goal among those not vetoed. If all are
-   vetoed, pick the least risky.
+The simulator creates random rooms with round and rectangular obstacles. The robot can't speed up or stop instantly, and its LiDAR has 36 beams with some noise and missing readings to make it more realistic.
 
-Training, validation and test data come from different maps. Neighboring states on one map are
-nearly identical, so splitting by example would let the test set leak into training.
+To create the training data, the robot is placed in a random position with a random speed and command. The simulator then holds that command for 1.5 seconds and records whether the robot crashed. The network takes in the LiDAR reading, the current speed, and the command, and predicts the probability of a crash.
 
-## Run it
+After training, the predictions are adjusted using separate validation maps so that the probabilities are accurate (a predicted 20% should crash about 20% of the time). The cutoff for blocking a command is then set to catch 98% of crashes. The geometry check is tuned to the same 98% to keep the comparison fair.
 
-Python 3.10 or newer. A trained model is included, so `evaluate` works right away.
+The training, validation, and test data all come from different maps. Two positions on the same map can look almost identical, so splitting them randomly would let the model see nearly the same examples in training and testing.
+
+## Running it
+
+Requires Python 3.10 or newer. It runs on a CPU, and the trained model is included, so you don't need to train it first.
 
 ```bash
 pip install -e ".[plots,dev]"
 pytest
 
-safety-filter evaluate --trials 100   # score the models, then drive
-safety-filter plot                    # redraw the figures
-safety-filter train                   # start over from new data
+safety-filter evaluate --trials 100   # test each version
+safety-filter plot                    # recreate the chart and animation
+safety-filter train                   # train a new model from scratch
 ```
 
-Everything runs on a CPU. `evaluate` rewrites `results/evaluation.json`, which also records how
-every single drive ended, so any two policies can be compared task by task.
+`evaluate` saves over `results/evaluation.json`, which has the full results, including how each drive ended.
 
-| Module | What is in it |
-|---|---|
-| `world.py` | Maps, distance to the nearest surface, ray casting |
-| `robot.py` | Motion and LiDAR |
-| `dataset.py` | Labelled examples and map-level splits |
-| `model.py`, `train.py` | The network, training, calibration, threshold |
-| `control.py` | The planner and every filter |
-| `evaluate.py`, `metrics.py` | Closed-loop trials and scores |
+The code is in `src/safety_filter`:
 
-## Limits
+- `world.py`: the maps, distance checks, and ray casting
+- `robot.py`: how the robot moves and what its LiDAR sees
+- `dataset.py`: creates the training, validation, and test data
+- `model.py` and `train.py`: the neural network and its training
+- `control.py`: steering toward the goal, and each version of the filter
+- `evaluate.py` and `metrics.py`: runs the drives and calculates the results
 
-- It is a 2D simulation with obstacles that do not move, and it has not been run on a real robot.
-- The filter lowers the crash rate. It does not guarantee safety.
-- Trials start from rest, and only tasks with a wide enough path to the goal are used.
+## Limitations
 
-## Background
-
-I first met collision prediction in a graduate AI course. This is a separate project with its own
-simulator, data, model and experiments, and it contains no course materials.
+This is only a 2D simulation, and it hasn't been tested on a real robot. The obstacles don't move, and the robot always starts from a stop. The filter makes crashes much less likely, but it can't guarantee that the robot won't crash.
